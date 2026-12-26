@@ -1,0 +1,108 @@
+package ru.fpl.lines
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Два сохраняемых профиля ("лето"/"зима") + флаги автозапуска и скрытия по скорости. */
+class ProfilesStore(context: Context) {
+    private val sp = context.getSharedPreferences("lines", Context.MODE_PRIVATE)
+
+    fun activeId(): String = sp.getString("active", "summer") ?: "summer"
+
+    fun setActive(id: String) {
+        sp.edit().putString("active", id).apply()
+    }
+
+    fun toggleActive(): String {
+        val next = if (activeId() == "summer") "winter" else "summer"
+        setActive(next)
+        return next
+    }
+
+    fun load(id: String = activeId()): LineParams {
+        val raw = sp.getString("p_$id", null)
+            ?: return if (id == "winter") Qashqai.winter else Qashqai.summer
+        return runCatching { fromJson(JSONObject(raw)) }.getOrElse { Qashqai.summer }
+    }
+
+    fun save(p: LineParams, id: String = activeId()) {
+        sp.edit().putString("p_$id", toJson(p.normalized()).toString()).apply()
+    }
+
+    fun resetFactory() {
+        sp.edit().remove("p_summer").remove("p_winter").apply()
+        setActive("summer")
+    }
+
+    var autostartEnabled: Boolean
+        get() = sp.getBoolean("autostart", false)
+        set(v) {
+            sp.edit().putBoolean("autostart", v).apply()
+        }
+
+    var hideBySpeed: Boolean
+        get() = sp.getBoolean("hide_by_speed", false)
+        set(v) {
+            sp.edit().putBoolean("hide_by_speed", v).apply()
+        }
+
+    private fun pt(o: JSONObject, k: String, def: P): P {
+        val j = o.optJSONObject(k) ?: return def
+        return P(j.optDouble("x", def.x.toDouble()).toFloat(), j.optDouble("y", def.y.toDouble()).toFloat())
+    }
+
+    private fun toJson(p: LineParams): JSONObject {
+        val arr = JSONArray()
+        p.lines.forEach {
+            arr.put(
+                JSONObject()
+                    .put("m", it.meters.toDouble())
+                    .put("on", it.enabled)
+                    .put("l", JSONObject().put("x", it.left.x.toDouble()).put("y", it.left.y.toDouble()))
+                    .put("r", JSONObject().put("x", it.right.x.toDouble()).put("y", it.right.y.toDouble()))
+            )
+        }
+        return JSONObject()
+            .put("enabled", p.enabled)
+            .put("bl", JSONObject().put("x", p.bumperLeft.x.toDouble()).put("y", p.bumperLeft.y.toDouble()))
+            .put("br", JSONObject().put("x", p.bumperRight.x.toDouble()).put("y", p.bumperRight.y.toDouble()))
+            .put("thickness", p.thickness.toDouble())
+            .put("alpha", p.alpha.toDouble())
+            .put("mirrorX", p.mirrorX)
+            .put("mirrorY", p.mirrorY)
+            .put("labels", p.showLabels)
+            .put("lines", arr)
+    }
+
+    private fun fromJson(o: JSONObject): LineParams {
+        val def = Qashqai.summer
+        val arr = o.optJSONArray("lines") ?: JSONArray()
+        val list = mutableListOf<DistLine>()
+        for (i in 0 until arr.length()) {
+            val j = arr.getJSONObject(i)
+            val m = j.optDouble("m", 1.0).toFloat()
+            val fallback = defaultLines().firstOrNull { it.meters == m }
+                ?: DistLine(m, P(0.3f, 0.6f), P(0.7f, 0.6f), true)
+            list.add(
+                DistLine(
+                    meters = m,
+                    left = pt(j, "l", fallback.left),
+                    right = pt(j, "r", fallback.right),
+                    enabled = j.optBoolean("on", true)
+                )
+            )
+        }
+        return LineParams(
+            enabled = o.optBoolean("enabled", true),
+            bumperLeft = pt(o, "bl", def.bumperLeft),
+            bumperRight = pt(o, "br", def.bumperRight),
+            thickness = o.optDouble("thickness", 4.0).toFloat(),
+            alpha = o.optDouble("alpha", 0.9).toFloat(),
+            mirrorX = o.optBoolean("mirrorX", false),
+            mirrorY = o.optBoolean("mirrorY", false),
+            showLabels = o.optBoolean("labels", true),
+            lines = if (list.size >= 5) list.sortedBy { it.meters } else defaultLines()
+        )
+    }
+}

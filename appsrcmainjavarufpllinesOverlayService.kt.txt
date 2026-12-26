@@ -1,0 +1,281 @@
+package ru.fpl.lines
+
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.PixelFormat
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.Toast
+
+class OverlayService : Service() {
+
+    private lateinit var store: ProfilesStore
+    private lateinit var wm: WindowManager
+
+    private var linesView: LinesView? = null
+    private var menuView: MenuView? = null
+    private var linesLp: WindowManager.LayoutParams? = null
+    private var menuLp: WindowManager.LayoutParams? = null
+
+    private var base: LineParams = LineParams()
+    private var visible = true
+    private var speedKmh = 0f
+    private var hideBySpeed = false
+    private var calibrating = false
+    private var userExit = false
+    private var locationManager: LocationManager? = null
+
+    private val gpsListener = LocationListener { loc: Location ->
+        speedKmh = if (loc.hasSpeed()) loc.speed * 3.6f else 0f
+        apply()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        store = ProfilesStore(this)
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        base = store.load()
+        hideBySpeed = store.hideBySpeed
+        startForeground(NOTIF_ID, notification())
+        FplLog.write(this, "OverlayService onCreate, профиль=${store.activeId()}")
+        scheduleWatchdog()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                userExit = true
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE -> {
+                visible = !visible
+                apply()
+            }
+            ACTION_CALIBRATE -> setCalibrating(!calibrating)
+            ACTION_PROFILE -> {
+                val id = store.toggleActive()
+                base = store.load(id)
+                visible = true
+                apply()
+                toast(if (id == "summer") "Профиль: лето" else "Профиль: зима")
+            }
+            ACTION_APPLY -> {
+                base = store.load()
+                hideBySpeed = store.hideBySpeed
+                apply()
+            }
+            else -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    FplLog.write(this, "Нет SYSTEM_ALERT_WINDOW — оверлей не создан")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (linesView == null) createWindows()
+                apply()
+                startGps()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun createWindows() {
+        val lv = LinesView(this)
+        lv.onChanged = { p ->
+            base = p
+            store.save(p)
+        }
+        linesView = lv
+
+        // Полосы не перехватывают касания: штатный передний вид Teyes остаётся управляемым.
+        linesLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        wm.addView(lv, linesLp)
+
+        val mv = MenuView(
+            this,
+            onToggleLines = { visible = !visible; apply() },
+            onCalibrate = { setCalibrating(!calibrating) },
+            onProfile = {
+                val id = store.toggleActive()
+                base = store.load(id)
+                apply()
+                toast(if (id == "summer") "Профиль: лето" else "Профиль: зима")
+            },
+            onExit = { userExit = true; stopSelf() },
+            onMove = { dx, dy -> moveMenu(dx, dy) }
+        )
+        menuView = mv
+
+        menuLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 30
+            y = 160
+        }
+        wm.addView(mv, menuLp)
+        mv.scheduleHide()
+        FplLog.write(this, "Окна оверлея созданы")
+    }
+
+    private fun moveMenu(dx: Int, dy: Int) {
+        val lp = menuLp ?: return
+        val m = resources.displayMetrics
+        lp.x = (lp.x + dx).coerceIn(0, m.widthPixels - 220)
+        lp.y = (lp.y + dy).coerceIn(0, m.heightPixels - 220)
+        runCatching { wm.updateViewLayout(menuView, lp) }
+    }
+
+    /** В калибровке слой становится касаемым, вне калибровки — прозрачным для пальцев. */
+    private fun setCalibrating(v: Boolean) {
+        calibrating = v
+        linesView?.calibrating = v
+        menuView?.calibrating = v
+        val lp = linesLp ?: return
+        lp.flags = if (v) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        runCatching { wm.updateViewLayout(linesView, lp) }
+        if (v) {
+            menuView?.scheduleHide()
+            toast("Калибровка: тяните точки на реальные метки")
+        } else {
+            store.save(base)
+            toast("Калибровка сохранена")
+        }
+        apply()
+        FplLog.write(this, "Калибровка=$v")
+    }
+
+    private fun apply() {
+        val speedHidden = hideBySpeed && speedKmh > 20f
+        val enabled = calibrating || (base.enabled && visible && !speedHidden)
+        linesView?.params = base.copy(enabled = enabled)
+    }
+
+    private fun startGps() {
+        if (!store.hideBySpeed) return
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            FplLog.write(this, "GPS: нет разрешения, скрытие по скорости не работает")
+            return
+        }
+        runCatching {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            locationManager = lm
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener, mainLooper)
+        }.onFailure { FplLog.write(this, "GPS ошибка: ${it.message}") }
+    }
+
+    private fun notification(): Notification {
+        val ch = "fpl_lines"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(ch, "Front Cam Lines", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return Notification.Builder(this, ch)
+            .setContentTitle("Front Cam Lines")
+            .setContentText("Парковочные линии поверх переднего вида Teyes")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentIntent(open)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Стоп", stop)
+            .setOngoing(true)
+            .build()
+    }
+
+    /** Если прошивка гасит BOOT_COMPLETED — периодически поднимаем сервис через AlarmManager. */
+    private fun scheduleWatchdog() {
+        if (!store.autostartEnabled) return
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        am.setInexactRepeating(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + 900_000,
+            900_000,
+            restartIntent()
+        )
+    }
+
+    private fun restartIntent(): PendingIntent = PendingIntent.getBroadcast(
+        this, 2, Intent(this, RestartReceiver::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun toast(s: String) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onDestroy() {
+        FplLog.write(this, "OverlayService onDestroy, userExit=$userExit")
+        runCatching { locationManager?.removeUpdates(gpsListener) }
+        menuView?.detach()
+        runCatching { wm.removeView(menuView) }
+        runCatching { wm.removeView(linesView) }
+        menuView = null
+        linesView = null
+        if (userExit) {
+            runCatching { (getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(restartIntent()) }
+        } else if (store.autostartEnabled) {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 5_000,
+                restartIntent()
+            )
+        }
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_START = "ru.fpl.lines.START"
+        const val ACTION_STOP = "ru.fpl.lines.STOP"
+        const val ACTION_TOGGLE = "ru.fpl.lines.TOGGLE"
+        const val ACTION_CALIBRATE = "ru.fpl.lines.CALIBRATE"
+        const val ACTION_PROFILE = "ru.fpl.lines.PROFILE"
+        const val ACTION_APPLY = "ru.fpl.lines.APPLY"
+        private const val NOTIF_ID = 42
+    }
+}
