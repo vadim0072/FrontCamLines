@@ -1,0 +1,1466 @@
+package ru.fpl.lines
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+
+/* ------------------------------------------------------------
+   Модель настроек
+   ------------------------------------------------------------ */
+
+data class Point(var x: Float, var y: Float)
+
+data class DistanceLine(
+    var meters: Float,
+    var left: Point,
+    var right: Point,
+    var shown: Boolean = true
+)
+
+data class LineConfig(
+    var enabled: Boolean = true,
+    var thickness: Float = 4f,
+    var alpha: Int = 230,
+    var labels: Boolean = true,
+    var mirrorX: Boolean = false,
+    var mirrorY: Boolean = false,
+    var bumperLeft: Point = Point(0.22f, 0.86f),
+    var bumperRight: Point = Point(0.78f, 0.86f),
+    var lines: MutableList<DistanceLine> = defaultLines()
+)
+
+fun defaultLines(): MutableList<DistanceLine> {
+    return mutableListOf(
+        DistanceLine(0.3f, Point(0.23f, 0.80f), Point(0.77f, 0.80f)),
+        DistanceLine(0.5f, Point(0.25f, 0.74f), Point(0.75f, 0.74f)),
+        DistanceLine(1.0f, Point(0.29f, 0.63f), Point(0.71f, 0.63f)),
+        DistanceLine(1.5f, Point(0.32f, 0.55f), Point(0.68f, 0.55f)),
+        DistanceLine(2.0f, Point(0.34f, 0.49f), Point(0.66f, 0.49f))
+    )
+}
+
+fun winterConfig(): LineConfig {
+    val config = LineConfig(
+        alpha = 245,
+        bumperLeft = Point(0.22f, 0.88f),
+        bumperRight = Point(0.78f, 0.88f)
+    )
+
+    config.lines.forEach {
+        it.left.y += 0.015f
+        it.right.y += 0.015f
+    }
+
+    return config
+}
+
+/* ------------------------------------------------------------
+   Хранение двух профилей
+   ------------------------------------------------------------ */
+
+class ProfilesStore(context: Context) {
+
+    private val preferences =
+        context.getSharedPreferences("front_cam_lines", Context.MODE_PRIVATE)
+
+    var activeProfile: String
+        get() = preferences.getString("active", "summer") ?: "summer"
+        set(value) {
+            preferences.edit().putString("active", value).apply()
+        }
+
+    var autostart: Boolean
+        get() = preferences.getBoolean("autostart", false)
+        set(value) {
+            preferences.edit().putBoolean("autostart", value).apply()
+        }
+
+    fun toggleProfile(): String {
+        activeProfile = if (activeProfile == "summer") "winter" else "summer"
+        return activeProfile
+    }
+
+    fun reset() {
+        preferences.edit().clear().apply()
+        activeProfile = "summer"
+    }
+
+    private fun loadPoint(
+        profile: String,
+        key: String,
+        default: Point
+    ): Point {
+        return Point(
+            preferences.getFloat("$profile.$key.x", default.x),
+            preferences.getFloat("$profile.$key.y", default.y)
+        )
+    }
+
+    fun load(profile: String = activeProfile): LineConfig {
+        val defaults = if (profile == "winter") winterConfig() else LineConfig()
+
+        val config = LineConfig(
+            enabled = preferences.getBoolean(
+                "$profile.enabled",
+                defaults.enabled
+            ),
+            thickness = preferences.getFloat(
+                "$profile.thickness",
+                defaults.thickness
+            ),
+            alpha = preferences.getInt(
+                "$profile.alpha",
+                defaults.alpha
+            ),
+            labels = preferences.getBoolean(
+                "$profile.labels",
+                defaults.labels
+            ),
+            mirrorX = preferences.getBoolean(
+                "$profile.mirrorX",
+                defaults.mirrorX
+            ),
+            mirrorY = preferences.getBoolean(
+                "$profile.mirrorY",
+                defaults.mirrorY
+            ),
+            bumperLeft = loadPoint(
+                profile,
+                "bumperLeft",
+                defaults.bumperLeft
+            ),
+            bumperRight = loadPoint(
+                profile,
+                "bumperRight",
+                defaults.bumperRight
+            ),
+            lines = defaultLines()
+        )
+
+        config.lines.forEachIndexed { index, line ->
+            line.shown = preferences.getBoolean(
+                "$profile.line$index.shown",
+                true
+            )
+            line.left = loadPoint(
+                profile,
+                "line$index.left",
+                line.left
+            )
+            line.right = loadPoint(
+                profile,
+                "line$index.right",
+                line.right
+            )
+        }
+
+        return config
+    }
+
+    fun save(config: LineConfig, profile: String = activeProfile) {
+        val editor = preferences.edit()
+
+        editor.putBoolean("$profile.enabled", config.enabled)
+        editor.putFloat("$profile.thickness", config.thickness)
+        editor.putInt("$profile.alpha", config.alpha)
+        editor.putBoolean("$profile.labels", config.labels)
+        editor.putBoolean("$profile.mirrorX", config.mirrorX)
+        editor.putBoolean("$profile.mirrorY", config.mirrorY)
+
+        fun savePoint(key: String, point: Point) {
+            editor.putFloat("$profile.$key.x", point.x)
+            editor.putFloat("$profile.$key.y", point.y)
+        }
+
+        savePoint("bumperLeft", config.bumperLeft)
+        savePoint("bumperRight", config.bumperRight)
+
+        config.lines.forEachIndexed { index, line ->
+            editor.putBoolean("$profile.line$index.shown", line.shown)
+            savePoint("line$index.left", line.left)
+            savePoint("line$index.right", line.right)
+        }
+
+        editor.apply()
+    }
+}
+
+/* ------------------------------------------------------------
+   Главный экран настроек
+   ------------------------------------------------------------ */
+
+class MainActivity : Activity() {
+
+    private lateinit var store: ProfilesStore
+    private lateinit var config: LineConfig
+    private lateinit var status: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        store = ProfilesStore(this)
+        config = store.load()
+
+        buildInterface()
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        if (::status.isInitialized) {
+            updateStatus()
+        }
+    }
+
+    private fun buildInterface() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(20))
+            setBackgroundColor(Color.rgb(18, 18, 18))
+        }
+
+        root.addView(
+            text(
+                "Front Cam Lines — Qashqai, камера у решётки",
+                21f
+            )
+        )
+
+        status = text("", 15f)
+        root.addView(status)
+
+        root.addView(
+            row(
+                button("Разрешить поверх окон") {
+                    requestOverlayPermission()
+                },
+                button("Показать линии") {
+                    startLines()
+                }
+            )
+        )
+
+        root.addView(
+            row(
+                button("Калибровка") {
+                    calibrate()
+                },
+                button("Скрыть / показать") {
+                    sendService(OverlayService.ACTION_TOGGLE)
+                }
+            )
+        )
+
+        root.addView(
+            row(
+                button("Профиль лето / зима") {
+                    store.toggleProfile()
+                    config = store.load()
+                    sendService(OverlayService.ACTION_APPLY)
+                    recreate()
+                },
+                button("Сброс к пресету Qashqai") {
+                    store.reset()
+                    config = store.load()
+                    sendService(OverlayService.ACTION_APPLY)
+                    recreate()
+                }
+            )
+        )
+
+        root.addView(
+            row(
+                button("Полностью выключить") {
+                    stopLines()
+                },
+                button("Обновить состояние") {
+                    updateStatus()
+                }
+            )
+        )
+
+        root.addView(
+            text(
+                "Активный профиль: ${profileName(store.activeProfile)}",
+                17f
+            )
+        )
+
+        root.addView(
+            slider(
+                "Толщина линий, px",
+                1,
+                10,
+                config.thickness.toInt()
+            ) { value ->
+                config.thickness = value.toFloat()
+                saveConfig()
+            }
+        )
+
+        root.addView(
+            slider(
+                "Непрозрачность, %",
+                20,
+                100,
+                config.alpha * 100 / 255
+            ) { value ->
+                config.alpha = (value * 255 / 100).coerceIn(0, 255)
+                saveConfig()
+            }
+        )
+
+        root.addView(
+            check("Линии включены", config.enabled) { value ->
+                config.enabled = value
+                saveConfig()
+            }
+        )
+
+        root.addView(
+            check("Показывать подписи расстояний", config.labels) { value ->
+                config.labels = value
+                saveConfig()
+            }
+        )
+
+        root.addView(
+            check("Зеркало по горизонтали", config.mirrorX) { value ->
+                config.mirrorX = value
+                saveConfig()
+            }
+        )
+
+        root.addView(
+            check("Зеркало по вертикали", config.mirrorY) { value ->
+                config.mirrorY = value
+                saveConfig()
+            }
+        )
+
+        root.addView(text("Отображаемые расстояния:", 17f))
+
+        config.lines.forEach { line ->
+            root.addView(
+                check(
+                    "Линия ${formatMeters(line.meters)}",
+                    line.shown
+                ) { value ->
+                    line.shown = value
+                    saveConfig()
+                }
+            )
+        }
+
+        root.addView(
+            check(
+                "Автозапуск после загрузки магнитолы",
+                store.autostart
+            ) { value ->
+                store.autostart = value
+                if (value) {
+                    requestOverlayPermission()
+                }
+            }
+        )
+
+        root.addView(
+            text(
+                "Калибровка:\n" +
+                    "1. Включите штатный передний вид TEYES.\n" +
+                    "2. Нажмите «Показать линии», затем «Калибровка».\n" +
+                    "3. Перетащите концы нижней белой линии на края бампера " +
+                    "или видимого края капота.\n" +
+                    "4. Положите метку на земле на расстоянии 0,5 м от бампера " +
+                    "и перетащите на неё концы линии 0,5 м.\n" +
+                    "5. Повторите для остальных расстояний.\n" +
+                    "6. В плавающем меню нажмите «Готово».\n\n" +
+                    "Боковые линии строятся автоматически через концы " +
+                    "поперечных линий. Это нужно для камеры с эффектом " +
+                    "«рыбий глаз».\n\n" +
+                    "Приложение не захватывает видео и не добавляет задержку. " +
+                    "Оно не определяет включение задней передачи.",
+                15f
+            )
+        )
+
+        val scroll = ScrollView(this)
+        scroll.addView(root)
+        setContentView(scroll)
+
+        updateStatus()
+    }
+
+    private fun saveConfig() {
+        store.save(config)
+        sendService(OverlayService.ACTION_APPLY)
+    }
+
+    private fun startLines() {
+        if (!Settings.canDrawOverlays(this)) {
+            requestOverlayPermission()
+            Toast.makeText(
+                this,
+                "Сначала разрешите показ поверх других приложений",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        sendService(OverlayService.ACTION_START)
+    }
+
+    private fun calibrate() {
+        if (!Settings.canDrawOverlays(this)) {
+            requestOverlayPermission()
+            return
+        }
+
+        sendService(OverlayService.ACTION_START)
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            sendService(OverlayService.ACTION_CALIBRATE)
+        }, 350)
+    }
+
+    private fun stopLines() {
+        try {
+            startService(
+                Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_STOP
+                }
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun sendService(action: String) {
+        if (!Settings.canDrawOverlays(this)) {
+            updateStatus()
+            return
+        }
+
+        try {
+            val intent = Intent(this, OverlayService::class.java).apply {
+                this.action = action
+            }
+
+            if (action == OverlayService.ACTION_START) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun requestOverlayPermission() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
+    private fun updateStatus() {
+        val overlayGranted = Settings.canDrawOverlays(this)
+
+        status.text =
+            "Показ поверх других окон: " +
+                if (overlayGranted) "РАЗРЕШЁН" else "НЕ РАЗРЕШЁН" +
+                "\nАвтозапуск: " +
+                if (store.autostart) "включён" else "выключен"
+    }
+
+    private fun profileName(profile: String): String {
+        return if (profile == "summer") "Лето" else "Зима"
+    }
+
+    private fun formatMeters(value: Float): String {
+        return String.format(Locale.US, "%.1f м", value)
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+
+    private fun text(value: String, size: Float): TextView {
+        return TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(Color.rgb(230, 230, 230))
+            setPadding(0, dp(8), 0, dp(8))
+        }
+    }
+
+    private fun button(value: String, action: () -> Unit): Button {
+        return Button(this).apply {
+            text = value
+            textSize = 14f
+            isAllCaps = false
+            minHeight = dp(48)
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+    }
+
+    private fun row(vararg buttons: Button): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            buttons.forEach { addView(it) }
+        }
+    }
+
+    private fun check(
+        title: String,
+        value: Boolean,
+        action: (Boolean) -> Unit
+    ): CheckBox {
+        return CheckBox(this).apply {
+            text = title
+            isChecked = value
+            minHeight = dp(48)
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, checked ->
+                action(checked)
+            }
+        }
+    }
+
+    private fun slider(
+        title: String,
+        minimum: Int,
+        maximum: Int,
+        value: Int,
+        action: (Int) -> Unit
+    ): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val label = text("$title: $value", 15f)
+
+        val seekBar = SeekBar(this).apply {
+            max = maximum - minimum
+            progress = value - minimum
+            minHeight = dp(48)
+
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        bar: SeekBar,
+                        progress: Int,
+                        fromUser: Boolean
+                    ) {
+                        label.text = "$title: ${progress + minimum}"
+                    }
+
+                    override fun onStartTrackingTouch(bar: SeekBar) {
+                    }
+
+                    override fun onStopTrackingTouch(bar: SeekBar) {
+                        action(bar.progress + minimum)
+                    }
+                }
+            )
+        }
+
+        container.addView(label)
+        container.addView(seekBar)
+        return container
+    }
+}
+
+/* ------------------------------------------------------------
+   Графический слой с парковочными линиями
+   ------------------------------------------------------------ */
+
+class LinesView(context: Context) : View(context) {
+
+    var config: LineConfig = LineConfig()
+    var contentVisible: Boolean = true
+    var calibration: Boolean = false
+    var onChanged: ((LineConfig) -> Unit)? = null
+
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 16f * resources.displayMetrics.density
+        isFakeBoldText = true
+        setShadowLayer(5f, 0f, 0f, Color.BLACK)
+    }
+
+    private data class Handle(
+        val kind: Int,
+        val index: Int,
+        val x: Float,
+        val y: Float
+    )
+
+    private var dragKind = -1
+    private var dragIndex = -1
+
+    private fun screenX(value: Float): Float {
+        return (if (config.mirrorX) 1f - value else value) * width
+    }
+
+    private fun screenY(value: Float): Float {
+        return (if (config.mirrorY) 1f - value else value) * height
+    }
+
+    private fun normalizedX(value: Float): Float {
+        var result = value / width.coerceAtLeast(1)
+        if (config.mirrorX) {
+            result = 1f - result
+        }
+        return result.coerceIn(0.02f, 0.98f)
+    }
+
+    private fun normalizedY(value: Float): Float {
+        var result = value / height.coerceAtLeast(1)
+        if (config.mirrorY) {
+            result = 1f - result
+        }
+        return result.coerceIn(0.02f, 0.98f)
+    }
+
+    private fun lineColor(meters: Float): Int {
+        return when {
+            meters >= 1.0f -> Color.WHITE
+            meters > 0.5f -> Color.rgb(255, 214, 0)
+            else -> Color.rgb(255, 55, 45)
+        }
+    }
+
+    private fun withAlpha(color: Int): Int {
+        return Color.argb(
+            config.alpha.coerceIn(0, 255),
+            Color.red(color),
+            Color.green(color),
+            Color.blue(color)
+        )
+    }
+
+    private fun handles(): List<Handle> {
+        val result = mutableListOf<Handle>()
+
+        result.add(
+            Handle(
+                0,
+                -1,
+                screenX(config.bumperLeft.x),
+                screenY(config.bumperLeft.y)
+            )
+        )
+
+        result.add(
+            Handle(
+                1,
+                -1,
+                screenX(config.bumperRight.x),
+                screenY(config.bumperRight.y)
+            )
+        )
+
+        config.lines.forEachIndexed { index, line ->
+            if (line.shown) {
+                result.add(
+                    Handle(
+                        2,
+                        index,
+                        screenX(line.left.x),
+                        screenY(line.left.y)
+                    )
+                )
+                result.add(
+                    Handle(
+                        3,
+                        index,
+                        screenX(line.right.x),
+                        screenY(line.right.y)
+                    )
+                )
+            }
+        }
+
+        return result
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        stroke.strokeWidth = config.thickness.coerceIn(1f, 10f)
+
+        val visibleLines = config.lines
+            .filter { it.shown }
+            .sortedBy { it.meters }
+
+        if (contentVisible) {
+            if (visibleLines.isNotEmpty()) {
+                val leftPath = Path()
+                val rightPath = Path()
+
+                leftPath.moveTo(
+                    screenX(config.bumperLeft.x),
+                    screenY(config.bumperLeft.y)
+                )
+                rightPath.moveTo(
+                    screenX(config.bumperRight.x),
+                    screenY(config.bumperRight.y)
+                )
+
+                visibleLines.forEach { line ->
+                    leftPath.lineTo(
+                        screenX(line.left.x),
+                        screenY(line.left.y)
+                    )
+                    rightPath.lineTo(
+                        screenX(line.right.x),
+                        screenY(line.right.y)
+                    )
+                }
+
+                stroke.color = withAlpha(Color.WHITE)
+                canvas.drawPath(leftPath, stroke)
+                canvas.drawPath(rightPath, stroke)
+            }
+
+            visibleLines.forEach { line ->
+                val color = withAlpha(lineColor(line.meters))
+                stroke.color = color
+
+                canvas.drawLine(
+                    screenX(line.left.x),
+                    screenY(line.left.y),
+                    screenX(line.right.x),
+                    screenY(line.right.y),
+                    stroke
+                )
+
+                if (config.labels) {
+                    textPaint.color = color
+
+                    val label = String.format(
+                        Locale.US,
+                        "%.1f м",
+                        line.meters
+                    )
+
+                    val labelX = (
+                        screenX(line.right.x) + dp(10)
+                        ).coerceAtMost(width - dp(100).toFloat())
+
+                    val labelY = (
+                        screenY(line.right.y) - dp(8)
+                        ).coerceAtLeast(dp(28).toFloat())
+
+                    canvas.drawText(
+                        label,
+                        labelX,
+                        labelY,
+                        textPaint
+                    )
+                }
+            }
+
+            stroke.color = withAlpha(Color.WHITE)
+
+            canvas.drawLine(
+                screenX(config.bumperLeft.x),
+                screenY(config.bumperLeft.y),
+                screenX(config.bumperRight.x),
+                screenY(config.bumperRight.y),
+                stroke
+            )
+
+            if (config.labels) {
+                textPaint.color = withAlpha(Color.WHITE)
+
+                canvas.drawText(
+                    "бампер",
+                    screenX(config.bumperLeft.x),
+                    (
+                        screenY(config.bumperLeft.y) + dp(28)
+                        ).coerceAtMost(height - dp(6).toFloat()),
+                    textPaint
+                )
+            }
+        }
+
+        if (calibration) {
+            val outerRadius = dp(22).toFloat()
+            val innerRadius = dp(8).toFloat()
+
+            handles().forEach { handle ->
+                fill.color = Color.argb(210, 0, 191, 165)
+                canvas.drawCircle(
+                    handle.x,
+                    handle.y,
+                    outerRadius,
+                    fill
+                )
+
+                fill.color = Color.argb(240, 255, 255, 255)
+                canvas.drawCircle(
+                    handle.x,
+                    handle.y,
+                    innerRadius,
+                    fill
+                )
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!calibration) {
+            return false
+        }
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val nearest = handles().minByOrNull {
+                    hypot(it.x - event.x, it.y - event.y)
+                } ?: return false
+
+                val distance = hypot(
+                    nearest.x - event.x,
+                    nearest.y - event.y
+                )
+
+                if (distance > dp(60)) {
+                    return false
+                }
+
+                dragKind = nearest.kind
+                dragIndex = nearest.index
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (dragKind < 0) {
+                    return false
+                }
+
+                movePoint(
+                    dragKind,
+                    dragIndex,
+                    normalizedX(event.x),
+                    normalizedY(event.y)
+                )
+
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                if (dragKind >= 0) {
+                    onChanged?.invoke(config)
+                }
+
+                dragKind = -1
+                dragIndex = -1
+                performClick()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    private fun movePoint(
+        kind: Int,
+        index: Int,
+        x: Float,
+        y: Float
+    ) {
+        when (kind) {
+            0 -> config.bumperLeft = Point(x, y)
+            1 -> config.bumperRight = Point(x, y)
+            2 -> {
+                if (index in config.lines.indices) {
+                    config.lines[index].left = Point(x, y)
+                }
+            }
+            3 -> {
+                if (index in config.lines.indices) {
+                    config.lines[index].right = Point(x, y)
+                }
+            }
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+}
+
+/* ------------------------------------------------------------
+   Перетаскиваемое плавающее меню
+   ------------------------------------------------------------ */
+
+class FloatingMenu(
+    context: Context,
+    private val onToggleLines: () -> Unit,
+    private val onCalibrate: () -> Unit,
+    private val onProfile: () -> Unit,
+    private val onExit: () -> Unit,
+    private val onMove: (Int, Int) -> Unit
+) : LinearLayout(context) {
+
+    private var expanded = false
+    private val burger: Button
+    private val calibrateButton: Button
+    private val additionalButtons = mutableListOf<Button>()
+
+    init {
+        orientation = VERTICAL
+        setPadding(dp(6), dp(6), dp(6), dp(6))
+
+        background = GradientDrawable().apply {
+            setColor(Color.argb(220, 20, 20, 20))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), Color.rgb(0, 191, 165))
+        }
+
+        burger = makeButton("☰") {}
+        addView(burger)
+
+        val linesButton = makeButton("Линии вкл / выкл") {
+            onToggleLines()
+        }
+
+        calibrateButton = makeButton("Калибровка") {
+            onCalibrate()
+        }
+
+        val profileButton = makeButton("Профиль лето / зима") {
+            onProfile()
+        }
+
+        val exitButton = makeButton("Выход") {
+            onExit()
+        }
+
+        additionalButtons.add(linesButton)
+        additionalButtons.add(calibrateButton)
+        additionalButtons.add(profileButton)
+        additionalButtons.add(exitButton)
+
+        additionalButtons.forEach {
+            it.visibility = View.GONE
+            addView(it)
+        }
+
+        installDragging()
+    }
+
+    fun setCalibration(value: Boolean) {
+        calibrateButton.text = if (value) "Готово" else "Калибровка"
+    }
+
+    private fun toggle() {
+        expanded = !expanded
+
+        additionalButtons.forEach {
+            it.visibility = if (expanded) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun installDragging() {
+        var previousX = 0f
+        var previousY = 0f
+        var moved = false
+
+        burger.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    previousX = event.rawX
+                    previousY = event.rawY
+                    moved = false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - previousX).toInt()
+                    val dy = (event.rawY - previousY).toInt()
+
+                    if (abs(dx) > dp(3) || abs(dy) > dp(3)) {
+                        moved = true
+                        onMove(dx, dy)
+                        previousX = event.rawX
+                        previousY = event.rawY
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        toggle()
+                    }
+                }
+            }
+
+            true
+        }
+    }
+
+    private fun makeButton(
+        title: String,
+        action: () -> Unit
+    ): Button {
+        return Button(context).apply {
+            text = title
+            textSize = 14f
+            isAllCaps = false
+            minWidth = dp(180)
+            minHeight = dp(48)
+            setTextColor(Color.WHITE)
+
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(45, 45, 45))
+                cornerRadius = dp(8).toFloat()
+            }
+
+            setOnClickListener {
+                action()
+            }
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+}
+
+/* ------------------------------------------------------------
+   Сервис, удерживающий оверлей на экране
+   ------------------------------------------------------------ */
+
+class OverlayService : Service() {
+
+    companion object {
+        const val ACTION_START = "ru.fpl.lines.START"
+        const val ACTION_STOP = "ru.fpl.lines.STOP"
+        const val ACTION_TOGGLE = "ru.fpl.lines.TOGGLE"
+        const val ACTION_CALIBRATE = "ru.fpl.lines.CALIBRATE"
+        const val ACTION_PROFILE = "ru.fpl.lines.PROFILE"
+        const val ACTION_APPLY = "ru.fpl.lines.APPLY"
+    }
+
+    private lateinit var store: ProfilesStore
+    private lateinit var windowManager: WindowManager
+    private lateinit var config: LineConfig
+
+    private var linesView: LinesView? = null
+    private var menuView: FloatingMenu? = null
+
+    private var linesParams: WindowManager.LayoutParams? = null
+    private var menuParams: WindowManager.LayoutParams? = null
+
+    private var linesVisible = true
+    private var calibration = false
+    private var userStopped = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+
+        store = ProfilesStore(this)
+        config = store.load()
+        windowManager =
+            getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        startForeground(1, createNotification())
+    }
+
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
+        val action = intent?.action ?: ACTION_START
+
+        if (action == ACTION_STOP) {
+            userStopped = true
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!ensureWindows()) {
+            userStopped = true
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        when (action) {
+            ACTION_TOGGLE -> {
+                linesVisible = !linesVisible
+                applyConfig()
+            }
+
+            ACTION_CALIBRATE -> {
+                setCalibration(!calibration)
+            }
+
+            ACTION_PROFILE -> {
+                if (calibration) {
+                    setCalibration(false)
+                }
+
+                store.toggleProfile()
+                config = store.load()
+                linesVisible = true
+                applyConfig()
+
+                Toast.makeText(
+                    this,
+                    if (store.activeProfile == "summer") {
+                        "Профиль: Лето"
+                    } else {
+                        "Профиль: Зима"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            ACTION_APPLY -> {
+                config = store.load()
+                applyConfig()
+            }
+
+            else -> {
+                config = store.load()
+                applyConfig()
+            }
+        }
+
+        return if (store.autostart) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
+    }
+
+    private fun ensureWindows(): Boolean {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "Нет разрешения на показ поверх других окон",
+                Toast.LENGTH_LONG
+            ).show()
+            return false
+        }
+
+        if (linesView != null) {
+            return true
+        }
+
+        val newLinesView = LinesView(this)
+
+        newLinesView.onChanged = { changed ->
+            config = changed
+            store.save(config)
+        }
+
+        linesView = newLinesView
+
+        linesParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams
+                        .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        windowManager.addView(newLinesView, linesParams)
+
+        val newMenu = FloatingMenu(
+            this,
+            onToggleLines = {
+                linesVisible = !linesVisible
+                applyConfig()
+            },
+            onCalibrate = {
+                setCalibration(!calibration)
+            },
+            onProfile = {
+                if (calibration) {
+                    setCalibration(false)
+                }
+
+                store.toggleProfile()
+                config = store.load()
+                linesVisible = true
+                applyConfig()
+
+                Toast.makeText(
+                    this,
+                    if (store.activeProfile == "summer") {
+                        "Профиль: Лето"
+                    } else {
+                        "Профиль: Зима"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onExit = {
+                userStopped = true
+                stopSelf()
+            },
+            onMove = { dx, dy ->
+                moveMenu(dx, dy)
+            }
+        )
+
+        menuView = newMenu
+
+        menuParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 30
+            y = 120
+        }
+
+        windowManager.addView(newMenu, menuParams)
+
+        applyConfig()
+        return true
+    }
+
+    private fun applyConfig() {
+        linesView?.let { view ->
+            view.config = config
+            view.contentVisible =
+                calibration || (config.enabled && linesVisible)
+            view.calibration = calibration
+            view.invalidate()
+        }
+
+        menuView?.setCalibration(calibration)
+    }
+
+    private fun setCalibration(value: Boolean) {
+        calibration = value
+
+        val params = linesParams ?: return
+        val view = linesView ?: return
+
+        params.flags = if (value) {
+            params.flags and
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            params.flags or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (_: Exception) {
+        }
+
+        if (!value) {
+            store.save(config)
+            Toast.makeText(
+                this,
+                "Калибровка сохранена",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            Toast.makeText(
+                this,
+                "Перетаскивайте зелёные точки на реальные метки",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
+        applyConfig()
+    }
+
+    private fun moveMenu(dx: Int, dy: Int) {
+        val params = menuParams ?: return
+        val menu = menuView ?: return
+
+        val metrics = resources.displayMetrics
+
+        params.x = (params.x + dx).coerceIn(
+            0,
+            (metrics.widthPixels - dp(200)).coerceAtLeast(0)
+        )
+
+        params.y = (params.y + dy).coerceIn(
+            0,
+            (metrics.heightPixels - dp(60)).coerceAtLeast(0)
+        )
+
+        try {
+            windowManager.updateViewLayout(menu, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createNotification(): Notification {
+        val channelId = "front_cam_lines"
+
+        val manager = getSystemService(NotificationManager::class.java)
+
+        manager.createNotificationChannel(
+            NotificationChannel(
+                channelId,
+                "Front Cam Lines",
+                NotificationManager.IMPORTANCE_LOW
+            )
+        )
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or
+                PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OverlayService::class.java).apply {
+                action = ACTION_STOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or
+                PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return Notification.Builder(this, channelId)
+            .setContentTitle("Front Cam Lines")
+            .setContentText("Линии работают поверх переднего вида")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Выключить",
+                stopIntent
+            )
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
+
+    override fun onDestroy() {
+        try {
+            menuView?.let { windowManager.removeView(it) }
+        } catch (_: Exception) {
+        }
+
+        try {
+            linesView?.let { windowManager.removeView(it) }
+        } catch (_: Exception) {
+        }
+
+        menuView = null
+        linesView = null
+
+        super.onDestroy()
+    }
+}
+
+/* ------------------------------------------------------------
+   Автозапуск после загрузки
+   ------------------------------------------------------------ */
+
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val store = ProfilesStore(context)
+
+        if (!store.autostart) {
+            return
+        }
+
+        if (!Settings.canDrawOverlays(context)) {
+            return
+        }
+
+        try {
+            context.startForegroundService(
+                Intent(context, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_START
+                }
+            )
+        } catch (_: Exception) {
+        }
+    }
+}
