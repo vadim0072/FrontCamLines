@@ -1,0 +1,160 @@
+package ru.fpl.lines
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import kotlin.math.abs
+
+/** Перетаскиваемая кнопка меню, автоскрытие через 10 секунд, все цели >= 48dp. */
+class MenuView(
+    context: Context,
+    private val onToggleLines: () -> Unit,
+    private val onCalibrate: () -> Unit,
+    private val onProfile: () -> Unit,
+    private val onExit: () -> Unit,
+    private val onMove: (Int, Int) -> Unit
+) : LinearLayout(context) {
+
+    private val density = resources.displayMetrics.density
+    private val handler = Handler(Looper.getMainLooper())
+    private val hideRunnable = Runnable { collapse() }
+    private var expanded = false
+
+    private val burger: Button
+    private val bLines: Button
+    private val bCal: Button
+    private val bProf: Button
+    private val bExit: Button
+
+    var calibrating = false
+        set(v) {
+            field = v
+            bCal.text = if (v) "Готово" else "Калибровка"
+        }
+
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+
+    init {
+        orientation = VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.argb(210, 16, 16, 16))
+            cornerRadius = dp(12).toFloat()
+        }
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+
+        burger = make("☰") { toggle() }
+        bLines = make("Полосы вкл/выкл") { onToggleLines(); scheduleHide() }
+        bCal = make("Калибровка") { onCalibrate(); scheduleHide() }
+        bProf = make("Профиль лето/зима") { onProfile(); scheduleHide() }
+        bExit = make("Выйти") { onExit() }
+
+        addView(burger)
+        addView(bLines)
+        addView(bCal)
+        addView(bProf)
+        addView(bExit)
+        collapse()
+    }
+
+    private fun make(t: String, action: () -> Unit): Button = Button(context).apply {
+        text = t
+        textSize = 15f
+        setTextColor(Color.WHITE)
+        minHeight = dp(48)
+        minWidth = dp(170)
+        background = GradientDrawable().apply {
+            setColor(Color.argb(235, 38, 38, 38))
+            cornerRadius = dp(10).toFloat()
+            setStroke(dp(1), Color.rgb(0, 191, 165))
+        }
+        setOnClickListener { action() }
+    }
+
+    private fun toggle() {
+        if (expanded) collapse() else expand()
+    }
+
+    private fun expand() {
+        expanded = true
+        bLines.visibility = View.VISIBLE
+        bCal.visibility = View.VISIBLE
+        bProf.visibility = View.VISIBLE
+        bExit.visibility = View.VISIBLE
+        scheduleHide()
+    }
+
+    private fun collapse() {
+        expanded = false
+        bLines.visibility = View.GONE
+        bCal.visibility = View.GONE
+        bProf.visibility = View.GONE
+        bExit.visibility = View.GONE
+        handler.removeCallbacks(hideRunnable)
+    }
+
+    fun scheduleHide() {
+        handler.removeCallbacks(hideRunnable)
+        handler.postDelayed(hideRunnable, 10_000)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(ev.rawX - downX) > dp(12) || abs(ev.rawY - downY) > dp(12)) {
+                    dragging = true
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                scheduleHide()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = (ev.rawX - downX).toInt()
+                val dy = (ev.rawY - downY).toInt()
+                if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                    dragging = true
+                    onMove(dx, dy)
+                    downX = ev.rawX
+                    downY = ev.rawY
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!dragging) toggle()
+                scheduleHide()
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun dp(v: Int) = (v * density).toInt()
+
+    fun detach() {
+        handler.removeCallbacksAndMessages(null)
+    }
+}

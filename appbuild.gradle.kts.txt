@@ -1,0 +1,36 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "ru.fpl.lines"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "ru.fpl.lines"
+        minSdk = 26
+        targetSdk = 30          // Android 10, прошивка Teyes SPro Plus
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+// Внешних зависимостей нет: только Kotlin stdlib, который добавляет сам плагин.
+dependencies {
+}

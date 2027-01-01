@@ -1,0 +1,203 @@
+package ru.fpl.lines
+
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+
+class MainActivity : Activity() {
+
+    private lateinit var store: ProfilesStore
+    private lateinit var status: TextView
+    private lateinit var logView: TextView
+    private var p: LineParams = LineParams()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = ProfilesStore(this)
+        p = store.load()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 20, 28, 20)
+            setBackgroundColor(Color.rgb(16, 16, 16))
+        }
+
+        root.addView(tv("Front Cam Lines — Nissan Qashqai, камера у решётки", 21f))
+        status = tv("", 14f)
+        root.addView(status)
+
+        root.addView(row(
+            btn("Разрешение поверх окон") {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            },
+            btn("Показать линии") { send(OverlayService.ACTION_START) }
+        ))
+        root.addView(row(
+            btn("Калибровка") { send(OverlayService.ACTION_CALIBRATE) },
+            btn("Скрыть/показать полосы") { send(OverlayService.ACTION_TOGGLE) }
+        ))
+        root.addView(row(
+            btn("Профиль лето/зима") {
+                store.toggleActive()
+                p = store.load()
+                recreate()
+            },
+            btn("Сброс к пресету Qashqai") {
+                store.resetFactory()
+                p = store.load()
+                recreate()
+            }
+        ))
+        root.addView(row(
+            btn("Стоп") { send(OverlayService.ACTION_STOP) },
+            btn("Обновить лог") { refresh() }
+        ))
+
+        root.addView(tv("Активный профиль: ${store.activeId()}", 16f))
+
+        root.addView(slider("Толщина линий, px (1–10)", 1, 10, p.thickness.toInt()) { v ->
+            p = p.copy(thickness = v.toFloat()); save()
+        })
+        root.addView(slider("Прозрачность, % (0–100)", 0, 100, (p.alpha * 100).toInt()) { v ->
+            p = p.copy(alpha = v / 100f); save()
+        })
+
+        root.addView(check("Линии включены", p.enabled) { p = p.copy(enabled = it); save() })
+        root.addView(check("Подписи расстояний", p.showLabels) { p = p.copy(showLabels = it); save() })
+        root.addView(check("Зеркало по X", p.mirrorX) { p = p.copy(mirrorX = it); save() })
+        root.addView(check("Зеркало по Y", p.mirrorY) { p = p.copy(mirrorY = it); save() })
+
+        root.addView(tv("Дистанционные линии (включаются по одной):", 16f))
+        p.lines.forEachIndexed { i, d ->
+            root.addView(check("${d.meters} м", d.enabled) { on ->
+                val list = p.lines.toMutableList()
+                list[i] = list[i].copy(enabled = on)
+                p = p.copy(lines = list)
+                save()
+            })
+        }
+
+        root.addView(tv("Автозапуск и скорость:", 16f))
+        root.addView(check("Автозапуск после загрузки магнитолы", store.autostartEnabled) {
+            store.autostartEnabled = it
+            if (it) requestOverlayIfNeeded()
+        })
+        root.addView(check("Скрывать полосы при скорости > 20 км/ч (GPS)", store.hideBySpeed) {
+            store.hideBySpeed = it
+            if (it) requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 11)
+            send(OverlayService.ACTION_APPLY)
+        })
+
+        root.addView(tv(
+            "Порядок калибровки:\n" +
+                "1. Включите передний вид в настройках Teyes, чтобы картинка была на экране.\n" +
+                "2. Нажмите «Показать линии» → «Калибровка».\n" +
+                "3. Перетащите два конца линии «бампер» на видимый край капота.\n" +
+                "4. Помощник встаёт (или ставится конус) на 0.5 м перед бампером — " +
+                "перетащите концы красной линии 0.5 м на его ступни.\n" +
+                "5. Повторите для 1.0 м и 2.0 м, затем для 0.3 м и 1.5 м.\n" +
+                "6. Нажмите «Готово» — профиль сохранится автоматически.\n" +
+                "Боковые линии строятся через концы поперечных, отдельно тянуть их не нужно.\n" +
+                "Расстояние мерьте по земле от переднего бампера, а не от камеры у решётки.",
+            14f
+        ))
+
+        logView = tv("", 12f)
+        root.addView(logView)
+
+        val scroll = ScrollView(this)
+        scroll.addView(root)
+        setContentView(scroll)
+        refresh()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refresh()
+    }
+
+    private fun save() {
+        store.save(p)
+        send(OverlayService.ACTION_APPLY)
+    }
+
+    private fun send(action: String) {
+        val i = Intent(this, OverlayService::class.java).setAction(action)
+        if (action == OverlayService.ACTION_START) startForegroundService(i) else startService(i)
+    }
+
+    private fun requestOverlayIfNeeded() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
+    }
+
+    private fun refresh() {
+        val gps = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        status.text = buildString {
+            appendLine("Разрешение «поверх других окон»: ${if (Settings.canDrawOverlays(this@MainActivity)) "OK" else "НЕТ — выдайте"}")
+            appendLine("GPS: ${if (gps) "OK" else "нет разрешения"}")
+            appendLine("Видео приложение не захватывает: задержка линий 0 мс, камера заднего вида не затрагивается.")
+        }
+        logView.text = "Лог /sdcard/fpl_log.txt:\n" + FplLog.readLast(this)
+    }
+
+    private fun tv(t: String, size: Float) = TextView(this).apply {
+        text = t
+        textSize = size
+        setTextColor(Color.rgb(225, 225, 225))
+        setPadding(0, 10, 0, 10)
+    }
+
+    private fun btn(t: String, a: () -> Unit) = Button(this).apply {
+        text = t
+        minHeight = 100
+        setOnClickListener { a() }
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    private fun row(vararg views: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        views.forEach { addView(it) }
+    }
+
+    private fun check(t: String, value: Boolean, a: (Boolean) -> Unit) = CheckBox(this).apply {
+        text = t
+        isChecked = value
+        minHeight = 96
+        setTextColor(Color.WHITE)
+        setOnCheckedChangeListener { _, v -> a(v) }
+    }
+
+    private fun slider(title: String, min: Int, max: Int, value: Int, a: (Int) -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val label = tv("$title: $value", 15f)
+        box.addView(label)
+        box.addView(SeekBar(this).apply {
+            this.max = max - min
+            progress = value - min
+            minHeight = 96
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, pr: Int, fromUser: Boolean) {
+                    val v = pr + min
+                    label.text = "$title: $v"
+                    if (fromUser) a(v)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+        })
+        return box
+    }
+}

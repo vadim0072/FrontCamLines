@@ -1,0 +1,50 @@
+package ru.fpl.lines
+
+/** Точка в нормализованных координатах экрана 0..1 — не зависит от разрешения 1280x720. */
+data class P(val x: Float, val y: Float)
+
+/** Поперечная дистанционная линия: метры + два перетаскиваемых конца. */
+data class DistLine(
+    val meters: Float,
+    val left: P,
+    val right: P,
+    val enabled: Boolean
+)
+
+data class LineParams(
+    val enabled: Boolean = true,
+    val bumperLeft: P = P(0.22f, 0.86f),   // линия "бампер" = видимый край капота Qashqai
+    val bumperRight: P = P(0.78f, 0.86f),
+    val thickness: Float = 4f,             // 1..10 px
+    val alpha: Float = 0.9f,               // 0..1
+    val mirrorX: Boolean = false,
+    val mirrorY: Boolean = false,
+    val showLabels: Boolean = true,
+    val lines: List<DistLine> = defaultLines()
+) {
+    fun normalized(): LineParams = copy(
+        thickness = thickness.coerceIn(1f, 10f),
+        alpha = alpha.coerceIn(0f, 1f)
+    )
+}
+
+fun defaultLines(): List<DistLine> = listOf(
+    DistLine(0.3f, P(0.23f, 0.80f), P(0.77f, 0.80f), true),
+    DistLine(0.5f, P(0.25f, 0.74f), P(0.75f, 0.74f), true),
+    DistLine(1.0f, P(0.29f, 0.63f), P(0.71f, 0.63f), true),
+    DistLine(1.5f, P(0.32f, 0.55f), P(0.68f, 0.55f), true),
+    DistLine(2.0f, P(0.34f, 0.49f), P(0.66f, 0.49f), true)
+)
+
+/** Пресет "Qashqai, камера у решётки радиатора": стартовая геометрия, дальше — калибровка пальцем. */
+object Qashqai {
+    val summer = LineParams()
+    val winter = LineParams(
+        bumperLeft = P(0.22f, 0.88f),
+        bumperRight = P(0.78f, 0.88f),
+        alpha = 0.95f,
+        lines = defaultLines().map {
+            it.copy(left = P(it.left.x, it.left.y + 0.015f), right = P(it.right.x, it.right.y + 0.015f))
+        }
+    )
+}

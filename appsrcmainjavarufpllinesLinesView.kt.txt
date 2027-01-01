@@ -1,0 +1,188 @@
+package ru.fpl.lines
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.view.MotionEvent
+import android.view.View
+import java.util.Locale
+import kotlin.math.hypot
+
+/**
+ * Слой парковочных линий. Видео не рисуется вообще — оно остаётся штатным окном Teyes.
+ * В режиме калибровки все опорные точки перетаскиваются пальцем.
+ */
+class LinesView(context: Context) : View(context) {
+
+    var params: LineParams = LineParams()
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var calibrating = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var onChanged: ((LineParams) -> Unit)? = null
+
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 26f
+        isFakeBoldText = true
+        setShadowLayer(5f, 0f, 0f, Color.BLACK)
+    }
+
+    private data class Handle(val kind: Int, val index: Int, val x: Float, val y: Float)
+
+    private var dragKind = -1
+    private var dragIndex = -1
+
+    private fun sx(v: Float) = (if (params.mirrorX) 1f - v else v) * width
+    private fun sy(v: Float) = (if (params.mirrorY) 1f - v else v) * height
+
+    private fun nx(screenX: Float): Float {
+        val t = screenX / width.coerceAtLeast(1)
+        return (if (params.mirrorX) 1f - t else t).coerceIn(0.02f, 0.98f)
+    }
+
+    private fun ny(screenY: Float): Float {
+        val t = screenY / height.coerceAtLeast(1)
+        return (if (params.mirrorY) 1f - t else t).coerceIn(0.02f, 0.98f)
+    }
+
+    /** Белый >= 1 м, жёлтый 0.5..1 м, красный <= 0.5 м. */
+    private fun colorFor(m: Float, a: Int): Int {
+        val c = when {
+            m >= 1.0f -> Color.WHITE
+            m > 0.5f -> Color.rgb(255, 214, 0)
+            else -> Color.rgb(255, 45, 35)
+        }
+        return Color.argb(a, Color.red(c), Color.green(c), Color.blue(c))
+    }
+
+    private fun label(m: Float) = String.format(Locale.US, "%.1f м", m)
+
+    private fun active() = params.lines.filter { it.enabled }.sortedBy { it.meters }
+
+    private fun handles(): List<Handle> {
+        val list = mutableListOf<Handle>()
+        list.add(Handle(0, -1, sx(params.bumperLeft.x), sy(params.bumperLeft.y)))
+        list.add(Handle(1, -1, sx(params.bumperRight.x), sy(params.bumperRight.y)))
+        params.lines.forEachIndexed { i, d ->
+            if (!d.enabled) return@forEachIndexed
+            list.add(Handle(2, i, sx(d.left.x), sy(d.left.y)))
+            list.add(Handle(3, i, sx(d.right.x), sy(d.right.y)))
+        }
+        return list
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val p = params
+        val a = (p.alpha.coerceIn(0f, 1f) * 255).toInt()
+        stroke.strokeWidth = p.thickness.coerceIn(1f, 10f)
+        val act = active()
+
+        if (p.enabled && a > 0) {
+            // Боковые линии — ломаная через концы поперечных: на неисправленном fisheye
+            // прямая траектория не совпала бы с реальной геометрией кадра.
+            if (act.isNotEmpty()) {
+                val left = Path()
+                ```kotlin
+                val right = Path()
+                left.moveTo(sx(p.bumperLeft.x), sy(p.bumperLeft.y))
+                right.moveTo(sx(p.bumperRight.x), sy(p.bumperRight.y))
+                act.forEach {
+                    left.lineTo(sx(it.left.x), sy(it.left.y))
+                    right.lineTo(sx(it.right.x), sy(it.right.y))
+                }
+                stroke.color = Color.argb(a, 255, 255, 255)
+                canvas.drawPath(left, stroke)
+                canvas.drawPath(right, stroke)
+            }
+
+            act.forEach { d ->
+                val c = colorFor(d.meters, a)
+                stroke.color = c
+                canvas.drawLine(sx(d.left.x), sy(d.left.y), sx(d.right.x), sy(d.right.y), stroke)
+                if (p.showLabels) {
+                    text.color = c
+                    val tx = (sx(d.right.x) + 14f).coerceAtMost(width - 130f)
+                    val ty = (sy(d.right.y) - 10f).coerceAtLeast(32f)
+                    canvas.drawText(label(d.meters), tx, ty, text)
+                }
+            }
+
+            stroke.color = Color.argb(a, 255, 255, 255)
+            canvas.drawLine(sx(p.bumperLeft.x), sy(p.bumperLeft.y), sx(p.bumperRight.x), sy(p.bumperRight.y), stroke)
+            if (p.showLabels) {
+                text.color = Color.argb(a, 255, 255, 255)
+                canvas.drawText(
+                    "бампер",
+                    sx(p.bumperLeft.x),
+                    (sy(p.bumperLeft.y) + 34f).coerceAtMost(height - 8f),
+                    text
+                )
+            }
+        }
+
+        if (calibrating) {
+            handles().forEach { h ->
+                fill.color = Color.argb(190, 0, 191, 165)
+                canvas.drawCircle(h.x, h.y, 24f, fill)
+                fill.color = Color.argb(235, 255, 255, 255)
+                canvas.drawCircle(h.x, h.y, 9f, fill)
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!calibrating) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val h = handles().minByOrNull { hypot(it.x - e.x, it.y - e.y) } ?: return false
+                if (hypot(h.x - e.x, h.y - e.y) > 80f) return false
+                dragKind = h.kind
+                dragIndex = h.index
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (dragKind < 0) return false
+                params = moved(dragKind, dragIndex, nx(e.x), ny(e.y))
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragKind >= 0) onChanged?.invoke(params)
+                dragKind = -1
+                dragIndex = -1
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun moved(kind: Int, index: Int, x: Float, y: Float): LineParams {
+        val p = params
+        return when (kind) {
+            0 -> p.copy(bumperLeft = P(x, y))
+            1 -> p.copy(bumperRight = P(x, y))
+            else -> {
+                val list = p.lines.toMutableList()
+                if (index !in list.indices) return p
+                val d = list[index]
+                list[index] = if (kind == 2) d.copy(left = P(x, y)) else d.copy(right = P(x, y))
+                p.copy(lines = list)
+            }
+        }
+    }
+}
